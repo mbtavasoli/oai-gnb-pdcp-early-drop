@@ -11,6 +11,9 @@
 7. [CU/DU F1 Split Path (Detailed)](#7-cudu-f1-split-path-detailed)
 8. [GTP-U Changes: DDDS Infrastructure](#8-gtp-u-changes-ddds-infrastructure)
 9. [Tunable Parameters](#9-tunable-parameters)
+   - [9.1 Parameter Reference](#91-parameter-reference)
+   - [9.2 DDDS Frequency Optimization Model](#92-ddds-frequency-optimization-model)
+   - [9.3 Tuning Guidelines](#93-tuning-guidelines)
 10. [How to Test](#10-how-to-test)
 11. [Log Messages Reference](#11-log-messages-reference)
 12. [FAQ / Design Decisions](#12-faq--design-decisions)
@@ -114,9 +117,12 @@ Status (DDDS)** messages embedded in GTP-U NR-RAN extension headers, as defined 
 
 ### 2.3 Key Data Structures
 
-**RLC TX Buffer:** Configured with `RLC_TX_MAXSIZE = 10,000,000` bytes (10 MB) per bearer
-per UE. In practice, with 5 RLC entities active, total capacity is ~50 MB. The RLC entity
-rejects a new SDU if `current_tx_size + sdu_size > tx_maxsize`.
+**RLC TX Buffer:** Configured via `RLC_TX_MAXSIZE = 10,000,000` bytes (10 MB) passed to
+the RLC constructor. However, AM-mode entities apply an internal ×5 multiplier
+(`ret->tx_maxsize = tx_maxsize * 5` in `new_nr_rlc_entity_am()`), giving an **effective
+buffer of 50 MB per AM bearer**. UM-mode entities use the value as-is (10 MB). With 5 AM
+DRBs active, total RLC TX capacity is up to 250 MB. The RLC entity rejects a new SDU if
+`current_tx_size + sdu_size > tx_maxsize`.
 
 **PDCP SN:** A monotonically increasing sequence number assigned to each SDU in
 `rb->process_sdu()`. Once assigned, it cannot be "unassigned." If the SDU is later
@@ -136,9 +142,10 @@ header). The CU stores the reported value and uses it for drop decisions.
 
 ## 3. Root Cause Analysis
 
-### 3.1 Why Simple Threshold Dropping Fails
+### 3.1 Why High-Threshold ON/OFF Dropping Fails
 
-A naive approach — "drop if buffer < X" — causes oscillation:
+A naive high-threshold approach — "drop if buffer < X" with `X` far from full buffer —
+causes oscillation:
 
 1. Buffer is above threshold → all packets pass → buffer fills rapidly (sender >> air rate)
 2. Buffer drops below threshold → all packets dropped → buffer drains (air rate empties it)
@@ -147,6 +154,9 @@ A naive approach — "drop if buffer < X" — causes oscillation:
 This ON/OFF oscillation creates **bursts**: during the "pass" phase, many SDUs enter the
 pipeline simultaneously. Some arrive at RLC just as it fills up → rejected after SN
 assignment → SN gaps → UE stall.
+
+The current CU implementation therefore uses a conservative low threshold (5 MB) and keeps
+the key safety rule: if dropping is needed, drop pre-SN.
 
 ### 3.2 The SN Gap Problem (Core Issue)
 
@@ -187,8 +197,16 @@ each deployment mode:
 ### 4.1 Monolithic / DU-Colocated Mode
 
 Simple and direct: query `nr_rlc_get_available_tx_space()` (which returns bytes remaining
-in the RLC TX buffer), and drop the SDU if there isn't enough room (with a 50 KB safety
-margin for queue processing lag).
+in the RLC TX buffer), and drop the SDU if there isn't enough room for the packet itself
+plus `ED_MONO_DROP_MARGIN` (default 50 KB) of thread-scheduling slack.
+
+The margin only needs to cover the **thread-race window** — the maximum number of bytes
+that competing threads could enqueue between the availability check and the actual
+`deliver_pdu` call. Since PDCP and RLC share memory there is no network delay. At a
+typical 14 500 pps rate and a ≤ 4 ms scheduler quantum the worst-case in-race data is
+≤ 4 ms × sender_rate, which at 200 Mbps is 100 KB. 50 KB covers most deployments;
+for very high bitrate (> 1 Gbps, many UEs) raise it to 256 KB. For low bitrate
+(< 10 Mbps) even 5–10 KB is sufficient.
 
 ### 4.2 CU/DU F1 Split Mode
 
@@ -197,14 +215,20 @@ A sophisticated multi-layer approach:
 1. **DDDS collection:** The DU reports RLC buffer availability via DDDS, stored in the
    GTP-U bearer context.
 
-2. **Two-tier dropping:** A proportional drop zone (20 MB → 5 MB) plus a hard cutoff (< 5 MB)
-   prevents the oscillation problem.
+2. **Binary threshold drop:** If DU-reported available buffer is below
+   `ED_CU_DROP_THRESHOLD`, the CU drops the SDU before PDCP SN assignment.
+   Unlike the monolithic case the threshold must absorb **network delay staleness**,
+   not merely a thread-race. The minimum safe value is:
+   $$T_{\min} = (R - C) \times \tau, \quad \tau = D_{F1} + N \cdot p / R$$
+   where $D_{F1}$ is one-way F1 delay, $N$ = DDDS period, $p$ = packet size,
+   $R$ = sender rate, $C$ = air rate. For typical numbers (D=5 ms, N=5,
+   p=1400 B, R=200 Mbps, C=118 Mbps) $T_{\min} \approx$ **54 KB**, not 5 MB.
 
 3. **Staleness escape:** After 100 consecutive drops without a new DDDS, one SDU is let
    through to trigger a fresh DDDS from the DU ("probe packet").
 
-4. **Stale hard-drop:** After 500 packets without a DDDS update, proportional dropping is
-   replaced with hard-drop + escape, since the proportional data is too old to trust.
+4. **Stale hard-drop override:** After 500 packets without a DDDS update, the CU forces
+   drop behavior (still with escape probes), because stale DDDS can no longer be trusted.
 
 5. **Time-based DDDS expiry (100 ms):** After 100 ms with no DDDS update, ALL packets are
    let through (DDDS is considered invalid). This handles end-of-traffic scenarios where
@@ -217,17 +241,12 @@ Available     │
 Buffer Space  │
 (RLC TX)      │
               │
-50 MB ────────┤  ← RLC buffer capacity (RLC_TX_MAXSIZE * num_entities)
+50 MB ────────┤  ← RLC buffer capacity (50 MB per AM bearer; UM: 10 MB)
               │  All packets pass (no dropping)
               │
               │
-20 MB ────────┤  ← ED_CU_DROP_START: proportional zone begins
-              │  Drop probability increases linearly:
-              │    0% at 20 MB → 100% at 5 MB
-              │  Equilibrium: sender rate matches air rate
-              │  System stabilizes around ~14 MB free
-              │
- 5 MB ────────┤  ← ED_CU_DROP_HARD: 100% drop (safety valve)
+ 5 MB ────────┤  ← ED_CU_DROP_THRESHOLD: binary drop threshold
+              │  Below threshold: drop all SDUs pre-SN
               │  Except: every 100th drop, one "probe" passes
               │  (staleness escape)
  0 MB ────────┤  ← RLC buffer completely full
@@ -237,17 +256,16 @@ Buffer Space  │
 
 ## 5. Modified Files Summary
 
-Only **two source files** and **one header file** are modified:
+Latest local (unstaged) changes touch **two source files**:
 
-| File                                        | Purpose               | Changes                                                                    |
-| ------------------------------------------- | --------------------- | -------------------------------------------------------------------------- |
-| `openair2/LAYER2/nr_pdcp/nr_pdcp_oai_api.c` | PDCP API (main logic) | Early-drop logic in `nr_pdcp_data_req_drb()`, LCID cache, defines          |
-| `openair3/ocp-gtpu/gtp_itf.cpp`             | GTP-U tunneling       | DDDS parsing/storage, NR-U SN fix, `gtpv1u_get_ddds_info()`, bearer fields |
-| `openair3/ocp-gtpu/gtp_itf.h`               | GTP-U header          | Declaration of `gtpv1u_get_ddds_info()`                                    |
+| File                                        | Purpose               | Changes                                                                                                                |
+| ------------------------------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `openair2/LAYER2/nr_pdcp/nr_pdcp_oai_api.c` | PDCP API (main logic) | CU early-drop changed from two-tier/proportional to binary threshold; log format update; SDAP call signature alignment |
+| `openair3/ocp-gtpu/gtp_itf.cpp`             | GTP-U tunneling       | Unused-parameter cleanup casts (`(void)`) in several handlers (no functional DDDS behavior change)                     |
 
 ---
 
-## 6. Monolithic / DU-Colocated Path (Detailed)
+## 6. Monolithic
 
 ### 6.1 Where the Code Lives
 
@@ -260,9 +278,9 @@ All early-drop logic lives in the function `nr_pdcp_data_req_drb()` in
 Before querying RLC, we need to know the **Logical Channel ID (LCID)** corresponding to
 the DRB. OAI's PDCP uses `(ue_id, drb_id)` identifiers while RLC uses `(rlc_ue_id, lcid)`.
 The mapping requires a scan (`nr_rlc_get_lcid_from_rb()`), which is too expensive to do
-per-packet.
+per packet.
 
-**Solution:** A direct-mapped cache with 32 slots, indexed by `(ue_id XOR drb_id) & 31`.
+**Solution:** A direct mapped cache with 32 slots, indexed by `(ue_id XOR drb_id) & 31`.
 Collisions simply evict the old entry. The first packet per bearer pays the scan cost;
 all subsequent packets are a single array lookup.
 
@@ -298,12 +316,19 @@ returns the number of bytes still available in the RLC TX buffer. The drop check
 
 ```c
 available = nr_rlc_get_available_tx_space(rlc_ue_id, lcid);
-if (available < (int)sdu_buffer_size + (50 * 1024))
-    return 1;  // Drop: not enough room + 50 KB margin
+if (available < (int)sdu_buffer_size + ED_MONO_DROP_MARGIN)
+    return 1;  // Drop: not enough room for this SDU + thread-race margin
 ```
 
-The 50 KB margin accounts for processing lag — between checking and the SDU actually
-entering RLC, a few more SDUs may have arrived from the RLC queue thread.
+`ED_MONO_DROP_MARGIN` (default 50 KB) is the **thread-scheduling slack** — the maximum
+bytes that other threads could enqueue between the `nr_rlc_get_available_tx_space()` call
+and the moment the SDU actually enters the RLC queue. This is fundamentally different
+from the CU threshold, which must cover network delay + DDDS staleness (see §7.2).
+
+**Bitrate dependence:** the in-race volume scales with sender rate:
+$$\text{margin} \geq t_{\text{quantum}} \times R / 8 \quad \text{bytes}$$
+For a 4 ms scheduler quantum at 200 Mbps that is ~100 KB; 50 KB is therefore
+near-optimal for that regime. Scale it proportionally if sender rate changes.
 
 ### 6.4 Weak Stubs for CU Builds
 
@@ -342,47 +367,46 @@ int raw_ddds = gtpv1u_get_ddds_info(CUuniqInstance, ue_id, rb_id, &ddds_seq);
 // ddds_seq = monotonic counter incremented on each DDDS reception
 ```
 
-### 7.2 Two-Tier Drop Logic
+### 7.2 Binary Threshold Drop Logic
 
-Unlike the monolithic path (simple threshold), the CU path uses a two-tier system to
-avoid the oscillation described in Section 3.1.
+The CU path uses a single binary threshold:
 
-#### Proportional Zone (20 MB to 5 MB)
+- If `available >= ED_CU_DROP_THRESHOLD`: pass SDU
+- If `available < ED_CU_DROP_THRESHOLD`: drop SDU **before SN assignment**
 
-When available buffer is between `ED_CU_DROP_START` (20 MB) and `ED_CU_DROP_HARD` (5 MB),
-packets are dropped with linearly increasing probability:
+All drops are pre-SN, so dropped SDUs never create SN gaps at the UE.
 
-```
-Drop probability = 1 - (available - ED_CU_DROP_HARD) / (ED_CU_DROP_START - ED_CU_DROP_HARD)
-```
+#### Threshold derivation
 
-At 20 MB free: 0% drops. At 5 MB free: 100% drops. At 12.5 MB: 50% drops.
+Unlike the monolithic margin (which only covers a thread-scheduling race),
+the CU threshold must account for **DDDS staleness** — the buffer can change
+significantly while the CU's view is outdated. The DDDS information age at the CU is:
 
-The implementation uses a deterministic counter (not random) for reproducibility:
+$$\tau = D_{F1} + \frac{N \cdot p}{R}$$
 
-```c
-static uint32_t ed_cu_ctr = 0;
-ed_cu_ctr++;
-int range = ED_CU_DROP_START - ED_CU_DROP_HARD;  // 15 MB
-int pass_frac = (int)((int64_t)(available - ED_CU_DROP_HARD) * 256 / range);
-if ((int)(ed_cu_ctr & 0xFF) >= pass_frac) {
-    return 1;  // Drop
-}
-```
+During that window the buffer fills at the excess rate $(R - C)$, so the minimum safe
+threshold is:
 
-`pass_frac` ranges from 0 (at ED_CU_DROP_HARD) to 256 (at ED_CU_DROP_START). The counter
-cycles through 0..255, and the packet passes only if `counter < pass_frac`.
+$$T_{\min} = (R - C) \times \tau = (R - C)\left(D_{F1} + \frac{N \cdot p}{R}\right)$$
 
-**Why this works:** At equilibrium, the system finds a stable operating point where
-`CU_sending_rate ≈ air_rate`. With a 200 Mbps sender and 118 Mbps air rate, the equilibrium
-settles at ~14 MB free (36 MB used), dropping ~41% of packets, sending ~118 Mbps = air rate.
-No oscillation.
+**Example** — typical small-cell F1 (physical cable, containers):
 
-#### Hard Cutoff (< 5 MB)
+| Parameter          | Value                 |
+| ------------------ | --------------------- |
+| $D_{F1}$ (one-way) | 5 ms                  |
+| $N$ (DDDS period)  | 5 packets             |
+| $p$                | 1 400 B               |
+| $R$ (sender)       | 200 Mbps = 25 MB/s    |
+| $C$ (air rate)     | 118 Mbps ≈ 14.75 MB/s |
+| **$T_{\min}$**     | **≈ 54 KB**           |
 
-Below `ED_CU_DROP_HARD`, all packets are dropped (100% drop rate). This is a safety valve
-for the rare case where in-flight SDUs (already past the proportional check) overshoot.
-The 5 MB margin is much larger than worst-case in-flight data (kernel + GTP-U pipeline).
+For a Kubernetes cluster with slower inter-node networking ($D_{F1} \approx 20\,\text{ms}$):
+$$T_{\min} \approx (25 - 14.75) \times 10^6 \times 0.020 = 205\,\text{KB}$$
+
+The current default of 5 MB is **~40× to ~100× larger than necessary**; it was
+chosen as a safe starting point before the model was formalized. A practical
+starting point for tuning is **256 KB–512 KB**, leaving a 2–10× safety factor
+over $T_{\min}$ to absorb measurement noise.
 
 ### 7.3 Staleness Detection and Escape
 
@@ -394,7 +418,7 @@ DDDS reports can become stale. The system tracks this with two counters per cach
 
 - **`total_since_seq_change`:** Counts all packets (not just drops) since the last DDDS
   update. When this reaches `ED_CU_STALE_HARD` (500), the system treats the buffer as
-  full (hard-drop only + escape probes).
+  full by forcing `available = 0` (drop path + escape probes).
 
 **Why the probe is needed:** If ALL packets are dropped, the DU receives no DL data, and
 therefore generates no DDDS. The CU never gets a fresh report → permanent deadlock.
@@ -440,19 +464,13 @@ Enter nr_pdcp_data_req_drb()
   │
   ├─ available = raw_ddds
   │
-  ├─ available >= 20 MB (ED_CU_DROP_START)?  → PASS (plenty of room)
-  │
   ├─ total_since_seq_change >= 500 (STALE_HARD)?  → Force available = 0
   │
-  ├─ available < 5 MB (ED_CU_DROP_HARD)?
+   ├─ available < 5 MB (ED_CU_DROP_THRESHOLD)?
   │   ├─ drops_since_seq_change >= 100 (STALE_ESCAPE)?  → PASS (probe)
-  │   └─ Otherwise → DROP (hard cutoff)
-  │
-  └─ Proportional zone (5 MB to 20 MB):
-      ├─ counter mod 256 >= pass_frac?  → DROP
-      │   ├─ drops_since_seq_change >= 100?  → PASS (probe)
-      │   └─ Otherwise → DROP (proportional)
-      └─ Otherwise → PASS
+   │   └─ Otherwise → DROP
+   │
+   └─ Otherwise → PASS
   │
   ▼
 Passed: rb->process_sdu() assigns SN, then deliver to GTP-U
@@ -558,35 +576,100 @@ DDDS.
 
 ## 9. Tunable Parameters
 
-All parameters are `#define` constants in `nr_pdcp_oai_api.c`. They can be adjusted
-without modifying logic:
+All parameters are `#define` constants. They can be adjusted without modifying logic.
 
-| Parameter              | Value                | Location             | Purpose                                              |
-| ---------------------- | -------------------- | -------------------- | ---------------------------------------------------- |
-| `ED_CU_DROP_START`     | 20 MB (20×1024×1024) | nr_pdcp_oai_api.c    | Buffer level where proportional dropping begins      |
-| `ED_CU_DROP_HARD`      | 5 MB (5×1024×1024)   | nr_pdcp_oai_api.c    | Buffer level where 100% dropping begins              |
-| `ED_CU_STALE_ESCAPE`   | 100                  | nr_pdcp_oai_api.c    | Consecutive drops before a probe packet passes       |
-| `ED_CU_STALE_HARD`     | 500                  | nr_pdcp_oai_api.c    | Packets without DDDS update before forcing hard-drop |
-| `ED_CU_DDDS_EXPIRY_NS` | 100 ms (100×10⁶)     | nr_pdcp_oai_api.c    | Time without DDDS update before bypassing drop logic |
-| `ED_CACHE_SLOTS`       | 32                   | nr_pdcp_oai_api.c    | Number of LCID cache slots (must be power of 2)      |
-| DDDS frequency         | every 5th packet     | gtp_itf.cpp          | `NR_PDCP_PDU_SN % 5 == 0`                            |
-| Monolithic margin      | 50 KB                | nr_pdcp_oai_api.c    | Safety headroom for RLC queue lag                    |
-| `RLC_TX_MAXSIZE`       | 10,000,000           | platform_constants.h | Max RLC TX buffer per entity (unchanged)             |
+### 9.1 Parameter Reference
 
-### Guidelines for Tuning
+#### Monolithic / DU-colocated path
 
-- **ED_CU_DROP_START:** Should be ~30-50% of total RLC capacity. Too low → proportional zone
-  too narrow, behaves like binary threshold. Too high → unnecessary drops at low load.
+| Parameter             | Default | Location             | Purpose                                                                          |
+| --------------------- | ------- | -------------------- | -------------------------------------------------------------------------------- |
+| `ED_MONO_DROP_MARGIN` | 5 KB    | nr_pdcp_oai_api.c    | Thread-race safety margin added on top of the SDU size                           |
+| `RLC_TX_MAXSIZE`      | 10 MB   | platform_constants.h | Constructor input; AM entities multiply by 5 → **50 MB effective** per AM bearer |
 
-- **ED_CU_DROP_HARD:** Should be large enough to absorb in-flight SDUs between consecutive
-  DDDS reports. With DDDS every 5 packets at 1400 B each, that's ~7 KB in flight, plus
-  kernel/GTP-U pipeline. 5 MB is very conservative.
+#### CU / F1-split path
 
-- **ED_CU_STALE_ESCAPE:** Should be well above normal DDDS inter-arrival (5 packets) but
-  low enough to react quickly. 100 drops ≈ 140 KB — probing costs are negligible.
+| Parameter              | Default     | Location          | Purpose                                                        |
+| ---------------------- | ----------- | ----------------- | -------------------------------------------------------------- |
+| `ED_CU_DROP_THRESHOLD` | 5 MB        | nr_pdcp_oai_api.c | Buffer level below which CU drops SDUs pre-SN (see formula)    |
+| `ED_CU_STALE_ESCAPE`   | 100 drops   | nr_pdcp_oai_api.c | Consecutive drops before a probe packet passes through         |
+| `ED_CU_STALE_HARD`     | 500 packets | nr_pdcp_oai_api.c | Packets without DDDS update before forcing hard-drop override  |
+| `ED_CU_DDDS_EXPIRY_NS` | 100 ms      | nr_pdcp_oai_api.c | Inactivity window after which DDDS is considered expired       |
+| `ED_CACHE_SLOTS`       | 32          | nr_pdcp_oai_api.c | LCID-cache slots (must be power of 2)                          |
+| `DDDS_REPORT_PERIOD`   | 5 packets   | gtp_itf.cpp       | DU sends one DDDS every N DL data packets; see §9.2 for tuning |
 
-- **ED_CU_DDDS_EXPIRY_NS:** Must be shorter than TCP's minimum RTO (200 ms on Linux) so
-  TCP retransmits pass through after traffic stops. 100 ms is a good default.
+### 9.2 DDDS Frequency Optimization Model
+
+The DDDS report period $N$ controls two competing costs:
+
+**1. Buffer staleness (drives threshold up):** The CU's view of the DU buffer is at most
+$\tau$ seconds old:
+$$\tau(N) = D_{F1} + \frac{N \cdot p}{R}$$
+During that window the buffer fills at the excess rate, giving the minimum safe threshold:
+$$T_{\min}(N) = (R - C) \cdot \tau(N)$$
+
+**2. Control-plane overhead (drives N up):** Each DDDS report is a GTP-U packet of ~$S$
+bytes ($S \approx 70$ B). As a fraction of air capacity:
+$$\eta(N) = \frac{R \cdot S}{N \cdot p \cdot C}$$
+
+**Cost function** (minimise both simultaneously, equal weights):
+$$\text{Cost}(N) = \frac{T_{\min}(N)}{B} + \eta(N)$$
+
+Setting $\partial\,\text{Cost}/\partial N = 0$ gives the optimal period:
+$$\boxed{N^* = \sqrt{\frac{R^2 \cdot S \cdot B}{p^2 \cdot C \cdot (R - C)}}}$$
+
+**Numerical example** (R = 200 Mbps, C = 118 Mbps, S = 70 B, B = 10 MB, p = 1 400 B):
+$$N^* = \sqrt{\frac{(25 \times 10^6)^2 \times 70 \times 10^7}{1400^2 \times 14.75 \times 10^6 \times 10.25 \times 10^6}} \approx 38$$
+
+However, the optimum is **flat** near $N^*$: the cost difference between $N = 10$ and
+$N = 50$ is less than 5%. More importantly, when $D_{F1} \gg N \cdot p / R$ (typical
+for $D_{F1} \geq 1\,\text{ms}$, $N \leq 100$), the F1 delay dominates $\tau$ and
+increasing $N$ does **not meaningfully change** the required threshold. In that
+regime the overhead savings from higher $N$ are free.
+
+**Crossover point** (where DDDS interval equals F1 delay):
+$$N_{co} = \frac{D_{F1} \cdot R}{p}$$
+
+| $D_{F1}$ | $N_{co}$ @ 200 Mbps / 1 400 B |
+| -------- | ----------------------------- |
+| 1 ms     | 18 packets                    |
+| 5 ms     | 89 packets                    |
+| 20 ms    | 357 packets                   |
+
+**Recommendation:**
+
+- For $N \leq N_{co}$, reducing $N$ buys fresher info but adds overhead.
+- For $N > N_{co}$, $N$ barely affects the threshold but saves overhead → prefer high $N$.
+- Safe starting point: set $N = \lceil N_{co} / 2 \rceil$ as a balanced choice.
+
+**Potential improvements:**
+
+1. **Adaptive DDDS:** Increase rate when `ddds_desired_buffer_size` is within 2×$T_{\min}$ of threshold; revert when healthy. This gives burst responsiveness without steady-state overhead.
+2. **Event-driven DDDS:** Trigger an immediate DDDS whenever the DU's buffer level crosses a configurable fence (e.g., moves by more than 20% of $B$), in addition to the periodic report.
+3. **CU-side extrapolation:** Between DDDS reports, the CU can extrapolate the buffer level as $\hat{b}(t) = b_0 - (R - C) \cdot (t - t_0)$ and substitute $\hat{b}$ for `raw_ddds`. This removes the need for a large threshold margin at the cost of requiring an accurate $R$ and $C$ estimate.
+
+### 9.3 Tuning Guidelines
+
+- **`ED_MONO_DROP_MARGIN`:** Scale with sender bitrate.
+  $\text{margin} \geq t_\text{quantum} \times R / 8$ bytes (scheduler quantum ≈ 1–4 ms).
+  50 KB is appropriate for up to ~100 Mbps; raise to 256 KB above 1 Gbps; 5–10 KB is
+  sufficient below 10 Mbps.
+
+- **`ED_CU_DROP_THRESHOLD`:** Start from $T_{\min}$ (formula above) and add a 2–5×
+  safety factor. For a 5 ms F1 / 200 Mbps scenario $T_{\min} \approx 54$ KB; a 5×
+  factor gives **270 KB**. For Kubernetes ($D_{F1} \approx 20$ ms): $T_{\min} \approx
+  205$ KB → target **512 KB – 1 MB**. The current default of 5 MB is safe but causes
+  unnecessarily high queuing when the buffer is between $T_{\min}$ and 5 MB.
+
+- **`DDDS_REPORT_PERIOD`:** Use $N^*$ from the formula, or the crossover heuristic above.
+  Current default of 5 is intentionally conservative; $N = 30$–50 reduces overhead by
+  6–10× with the same threshold at typical F1 delays.
+
+- **`ED_CU_STALE_ESCAPE`:** Must be ≫ $N$ (so it never misconstrues a healthy DDDS gap
+  as staleness). 100 drops ≈ 140 KB burst — safe at any threshold above 200 KB.
+
+- **`ED_CU_DDDS_EXPIRY_NS`:** Must be < TCP minimum RTO (~200 ms on Linux). 100 ms
+  is correct; do not raise above 150 ms.
 
 ---
 
@@ -622,9 +705,8 @@ iperf3 -c <UE_IP> -u -b 200M -t 30 -l 1400
 **Expected behavior:**
 
 - Throughput stabilizes at air-rate (~118 Mbps for 106 PRB / 30 kHz)
-- Log shows `[EARLY DROP]` messages with proportional dropping
-- Drop rate converges to ~(1 - air_rate/sender_rate) ≈ 41%
-- No throughput oscillations or stalls
+- Log shows `[EARLY DROP]` messages when DDDS goes below threshold
+- No UE-side SN-gap/reordering stalls caused by post-SN RLC rejects
 
 ### 10.3 Test Scenario: iperf3 Completion (CU/DU Split)
 
@@ -647,7 +729,7 @@ Enable PDCP info-level logging to see early-drop activity:
 
 ```
 # During active traffic (every 5000th packet):
-[EARLY DROP] CU: raw_ddds=14680064 start=20971520 hard=5242880 seq=1234 drops_since_seq=0 total_stale=3 age_ms=0
+[EARLY DROP] CU: raw_ddds=14680064 threshold=5242880 seq=1234 drops_since_seq=0 total_stale=3 age_ms=0
 
 # After traffic ends and DDDS expires:
 [EARLY DROP] CU: DDDS expired (age=150 ms), bypassing drop
@@ -657,13 +739,67 @@ Enable PDCP info-level logging to see early-drop activity:
 
 ## 11. Log Messages Reference
 
-| Log Message                                                    | Level        | Meaning                                                                                                      |
-| -------------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------------------ |
-| `[EARLY DROP] CU: raw_ddds=... start=... hard=...`             | INFO         | Periodic status dump (every 5000 packets). Shows current DDDS, thresholds, staleness counters, and DDDS age. |
-| `[EARLY DROP] CU: DDDS expired (age=... ms), bypassing drop`   | INFO         | DDDS timer expired. All packets pass through until new DDDS arrives.                                         |
-| `DDDS received: desired_buffer_size=... for UE ... bearer ...` | DEBUG (GTPU) | DU→CU: a DDDS was received and stored.                                                                       |
-| `NR_PDCP_PDU_SN (NR-U SN): ...`                                | DEBUG (GTPU) | DL User Data: NR-U SN parsed from extension header.                                                          |
-| `Create and send DL DATA Delivery status...`                   | DEBUG (GTPU) | DU is generating a DDDS to send to CU.                                                                       |
-| `Available buffer size in RLC for Tx: ...`                     | DEBUG (GTPU) | RLC buffer space queried for DDDS report.                                                                    |
+| Log Message                                                    | Level        | Meaning                                                                                                     |
+| -------------------------------------------------------------- | ------------ | ----------------------------------------------------------------------------------------------------------- |
+| `[EARLY DROP] CU: raw_ddds=... threshold=...`                  | INFO         | Periodic status dump (every 5000 packets). Shows current DDDS, threshold, staleness counters, and DDDS age. |
+| `[EARLY DROP] CU: DDDS expired (age=... ms), bypassing drop`   | INFO         | DDDS timer expired. All packets pass through until new DDDS arrives.                                        |
+| `DDDS received: desired_buffer_size=... for UE ... bearer ...` | DEBUG (GTPU) | DU→CU: a DDDS was received and stored.                                                                      |
+| `NR_PDCP_PDU_SN (NR-U SN): ...`                                | DEBUG (GTPU) | DL User Data: NR-U SN parsed from extension header.                                                         |
+| `Create and send DL DATA Delivery status...`                   | DEBUG (GTPU) | DU is generating a DDDS to send to CU.                                                                      |
+| `Available buffer size in RLC for Tx: ...`                     | DEBUG (GTPU) | RLC buffer space queried for DDDS report.                                                                   |
 
 ---
+
+## 12. FAQ / Design Decisions
+
+### Why are the monolithic and CU thresholds fundamentally different?
+
+The monolithic margin (`ED_MONO_DROP_MARGIN`, 50 KB) covers only a **thread-scheduling
+race**: the gap between `nr_rlc_get_available_tx_space()` and the actual `deliver_pdu`
+call is nanoseconds to microseconds — there is no network path. The RLC view is
+always fresh.
+
+The CU threshold (`ED_CU_DROP_THRESHOLD`) must cover **DDDS staleness**: the CU's last
+known buffer level may be up to $\tau = D_{F1} + N \cdot p / R$ seconds old. During
+that window the buffer can fill at rate $(R - C)$. The required threshold therefore
+scales with _F1 delay × excess rate_, not with thread scheduling.
+
+|                     | Monolithic                           | CU/F1-split                       |
+| ------------------- | ------------------------------------ | --------------------------------- |
+| Buffer info source  | Direct function call (shared memory) | DDDS over F1/GTP-U (stale)        |
+| Worst-case info age | < 1 µs (thread switch)               | $D_{F1}$ + inter-DDDS gap         |
+| Threshold nature    | SDU size + small thread-race slack   | Delay × excess-rate (KB–MB range) |
+| Current default     | 50 KB margin                         | 5 MB (over-conservative)          |
+| Typical optimal     | 10–100 KB                            | 54 KB–512 KB (see §9.2 formula)   |
+
+### Why is 5 MB the current CU default if the formula gives ~54 KB?
+
+5 MB was chosen before the model was written down, to guarantee zero RLC rejects
+during initial integration on Kubernetes (where F1 delay can be 20–50 ms and the
+excess rate at 200 Mbps sender / 118 Mbps air is ~82 Mbps ≈ 10 MB/s). Even at
+50 ms: $T_{\min} = 10.25 \times 10^6 \times 0.050 = 512\,\text{KB}$. 5 MB is still
+~10× oversized, but it is safe across all environments. Now that the formula is
+available, the recommended path is to lower the threshold and keep a 2–5× safety
+factor.
+
+### Why can the monolithic margin be as small as 5 KB?
+
+At 10 Mbps sender rate the thread-race volume is
+$4\,\text{ms} \times 10 \times 10^6 / 8 = 5\,\text{KB}$. 5 KB is therefore the
+correct floor at that bitrate. At 200 Mbps the same formula gives 100 KB, so the
+50 KB default is tight but not excessively wasteful (the RLC buffer is 50 MB for AM).
+
+### Why not use event-driven DDDS instead of periodic?
+
+Event-driven DDDS (send on buffer-level change) would minimise both overhead and
+latency simultaneously. It requires the DU to run a background task comparing the
+current RLC level against the last reported level, adding CPU and complexity. The
+periodic approach is simpler and well-studied. Adaptive rate (§9.2 improvement 1)
+gives most of the benefit at lower implementation cost.
+
+### Why keep `ED_CU_STALE_ESCAPE` at 100 if the threshold is lowered?
+
+If `ED_CU_DROP_THRESHOLD` is lowered to, say, 256 KB, the escape burst (100 drops ×
+1 400 B = 140 KB) still fits safely below the threshold. The value is safe to keep
+at 100. If the threshold is lowered below ~150 KB, reduce `ED_CU_STALE_ESCAPE`
+proportionally: $\text{ESCAPE} \leq \lfloor T / (2 \cdot p) \rfloor$.

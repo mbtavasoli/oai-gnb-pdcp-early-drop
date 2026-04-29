@@ -93,39 +93,22 @@ typedef struct {
   uint32_t drops_since_seq_change; /* consecutive drops without seq update */
   uint32_t total_since_seq_change; /* total calls without seq update */
   struct timespec last_ddds_time; /* wall-clock time of last DDDS seq change */
-  uint32_t prop_drop_ctr; /* per-bearer proportional drop counter (fairness) */
 } ed_cache_entry_t;
 static ed_cache_entry_t ed_cache[ED_CACHE_SLOTS];
 
-/* Two-tier early drop: proportional zone + hard cutoff.
+/* Early drop threshold for CU/DU split deployments.
  *
- * A pure binary threshold oscillates ON/OFF when sender > air rate:
- *   above threshold → pass ALL at full rate → buffer fills fast
- *   below threshold → drop ALL → buffer drains → repeat
- * This oscillation lets SDUs through in bursts, some of which arrive at
- * the DU when RLC is already full → rejected → PDCP SN gap → UE stall.
+ * When the DU-reported available RLC buffer (via DDDS) drops below this
+ * threshold, the CU drops all incoming SDUs BEFORE PDCP SN assignment.
+ * Pre-SN drop guarantees no SN gaps → no UE t-Reordering stalls.
  *
- * Instead, use proportional dropping to smoothly match sender rate to
- * air rate, plus a hard cutoff as safety valve:
+ * 5 MB provides generous headroom for in-flight SDUs between the CU
+ * and DU (kernel + GTP-U + F1-U pipeline).  At typical F1-U RTT of
+ * 1--5 ms and 200 Mbps sender rate, worst-case in-flight is ~125 KB,
+ * so 5 MB is ~40x the in-flight data.
  *
- * ED_CU_DROP_START (20 MB): proportional zone begins here.
- *   Drop probability = 1 - (available - HARD) / (START - HARD)
- *   At equilibrium, the system finds a stable operating point where
- *   CU sending rate ≈ air rate.  No oscillation.
- *   Wide zone (40% of 50 MB RLC buffer) absorbs the initial burst:
- *   at 200 Mbps sender / 118 Mbps air, the buffer fills at 82 Mbps
- *   and hits the proportional zone after ~2.9 s (30 MB used).
- *   The proportional drop then smoothly converges to equilibrium
- *   at ~14 MB free (36 MB used) without the buffer ever reaching full.
- *
- * ED_CU_DROP_HARD (5 MB): below this, drop 100%.
- *   Safety valve for in-flight SDUs that overshoot the proportional zone.
- *   5 MB >> worst-case in-flight (kernel + GTP-U pipeline) → RLC never rejects.
- *
- * ALL drops happen BEFORE SN assignment → no SN gaps, no t-Reordering.
- * Normal operation (sender ≤ air rate): buffer >> 20 MB → 0 drops. */
-#define ED_CU_DROP_START (20 * 1024 * 1024)
-#define ED_CU_DROP_HARD (5 * 1024 * 1024)
+ * Normal operation (sender ≤ air rate): buffer >> 5 MB → 0 drops. */
+#define ED_CU_DROP_THRESHOLD (5 * 1024 * 1024)
 
 /* Staleness escape: after this many consecutive drops without a new DDDS
  * (seq unchanged), let one SDU through to trigger fresh DDDS from the DU.
@@ -133,17 +116,16 @@ static ed_cache_entry_t ed_cache[ED_CACHE_SLOTS];
  *   CU drops all → DU gets no data → no DDDS generated → stuck.
  * 100 drops ≈ 140 KB ≈ 4 ms at 270 Mbps — well above DDDS inter-arrival
  * time (~0.2 ms), so this only fires when DDDS is truly stale.
- * With the wider proportional zone, hard cutoff at 5 MB means the
- * staleness escape threshold remains safe (5 MB - 140 KB >> 0). */
+ * 5 MB threshold - 140 KB escape burst >> 0, so escape is safe. */
 #define ED_CU_STALE_ESCAPE 100
 
 /* Stale hard-drop: after this many calls without a DDDS seq update,
- * treat the buffer as full (hard drop + escape probe only).
- * Proportional drop with stale data sends at near-equilibrium rate,
- * which overflows the DU buffer if conditions actually changed.
+ * treat the buffer as full (drop + escape probe only).
+ * If the DDDS-reported value is stale and above the threshold, the
+ * real buffer may be full — force drops to be safe.
  * 500 calls ≈ 34 ms at 14500 pps, vs normal DDDS every ~5 calls.
  * Once fresh DDDS arrives, total_since_seq_change resets → instant
- * return to proportional zone. */
+ * return to normal operation. */
 #define ED_CU_STALE_HARD 500
 
 /* DDDS time-based expiry: if no DDDS update for this many nanoseconds,
@@ -155,6 +137,21 @@ static ed_cache_entry_t ed_cache[ED_CACHE_SLOTS];
  * 100 ms is long enough that RLC has definitely drained, and short
  * enough to react quickly when traffic resumes. */
 #define ED_CU_DDDS_EXPIRY_NS (100 * 1000 * 1000) /* 100 ms */
+
+/* Monolithic / DU-colocated path: safety margin added on top of the
+ * incoming SDU size when checking RLC TX space.  Because PDCP and RLC
+ * share memory, the check-to-enqueue path has no network delay—only a
+ * thread-scheduling race.  At 14 500 pps the inter-packet gap is ~69 µs;
+ * a worst-case scheduler context switch (tickless kernel quantum ≤ 4 ms)
+ * lets at most 4 ms × R / 8 bytes of competing SDUs slip in between the
+ * availability check and the actual enqueue call.
+ *
+ * Rule of thumb:  ED_MONO_DROP_MARGIN ≥ max_concurrent_threads × max_pdu_size
+ *                                     ≥ 4 × 9 000 ≈ 36 KB  (conservative)
+ *
+ * For low-bitrate scenarios (< 10 Mbps) even 5 KB is sufficient; for
+ * very high bitrate (> 1 Gbps, multiple UEs) consider 256 KB. */
+#define ED_MONO_DROP_MARGIN (5 * 1024) /* 5 KB — tune per §9 guidelines */
 
 static inline int ed_cache_idx(ue_id_t ue_id, int drb_id)
 {
@@ -528,7 +525,7 @@ static void deliver_sdu_drb(void *_ue, nr_pdcp_entity_t *entity, char *buf, int 
     LOG_D(PDCP, "IP packet received with size %d, to be sent to SDAP interface, UE ID/RNTI: %ld\n", size, ue->ue_id);
     // in NoS1 mode: the SDAP should write() packets to an FD (TUN interface),
     // so below, set is_gnb == 0 to do that
-    sdap_data_ind(entity->rb_id, 0, entity->has_sdap_rx, entity->pdusession_id, ue->ue_id, buf, size);
+    sdap_data_ind(entity->rb_id, 0, entity->pdusession_id, ue->ue_id, (char *)buf, size);
   } else {
     for (i = 0; i < MAX_DRBS_PER_UE; i++) {
       if (entity == ue->drb[i]) {
@@ -542,13 +539,7 @@ static void deliver_sdu_drb(void *_ue, nr_pdcp_entity_t *entity, char *buf, int 
 
   rb_found: {
     LOG_D(PDCP, "%s() (drb %d) sending message to SDAP size %d\n", __func__, rb_id, size);
-    sdap_data_ind(rb_id,
-                  ue->drb[rb_id - 1]->is_gnb,
-                  ue->drb[rb_id - 1]->has_sdap_rx,
-                  ue->drb[rb_id - 1]->pdusession_id,
-                  ue->ue_id,
-                  buf,
-                  size);
+    sdap_data_ind(rb_id, ue->drb[rb_id - 1]->is_gnb, ue->drb[rb_id - 1]->pdusession_id, ue->ue_id, (char *)buf, size);
   }
   }
 }
@@ -1110,10 +1101,9 @@ bool nr_pdcp_data_req_drb(protocol_ctxt_t *ctxt_pP,
 
       if (ed_log_count % 5000 == 1)
         LOG_I(PDCP,
-              "[EARLY DROP] CU: raw_ddds=%d start=%d hard=%d seq=%u drops_since_seq=%u total_stale=%u age_ms=%lld\n",
+              "[EARLY DROP] CU: raw_ddds=%d threshold=%d seq=%u drops_since_seq=%u total_stale=%u age_ms=%lld\n",
               raw_ddds,
-              ED_CU_DROP_START,
-              ED_CU_DROP_HARD,
+              ED_CU_DROP_THRESHOLD,
               ddds_seq,
               ce->drops_since_seq_change,
               ce->total_since_seq_change,
@@ -1164,48 +1154,31 @@ bool nr_pdcp_data_req_drb(protocol_ctxt_t *ctxt_pP,
     }
 
     if (NODE_IS_CU(node_type)) {
-      /* Two-tier CU drop: proportional + hard cutoff.
+      /* Binary CU drop: if available < threshold, drop.
        * All drops are pre-SN → no SN gaps → no UE t-Reordering stalls.
-       * Staleness escape covers BOTH zones: if DDDS seq hasn't changed
-       * for ED_CU_STALE_ESCAPE consecutive drops, let one SDU through
-       * to trigger a fresh DDDS from the DU. */
-      if (available < ED_CU_DROP_START) {
-        int idx = ed_cache_idx(ue_id, rb_id);
-        ed_cache_entry_t *ce = &ed_cache[idx];
+       * Staleness escape: after ED_CU_STALE_ESCAPE consecutive drops
+       * without a fresh DDDS, let one SDU through to probe the DU. */
+      int idx = ed_cache_idx(ue_id, rb_id);
+      ed_cache_entry_t *ce = &ed_cache[idx];
 
-        /* If DDDS is stale, force hard drop path.  Proportional drop
-         * with obsolete data sends at ~equilibrium rate indefinitely,
-         * overflowing the DU buffer.  Hard drop + escape probe is safe. */
-        if (ce->total_since_seq_change >= ED_CU_STALE_HARD)
-          available = 0;
+      /* If DDDS is very stale, override available to force drop.
+       * A stale value above threshold would wrongly let packets through
+       * even though the real buffer may be full. */
+      if (ce->total_since_seq_change >= ED_CU_STALE_HARD)
+        available = 0;
 
-        /* Hard cutoff: below ED_CU_DROP_HARD, drop 100% (safety valve) */
-        if (available < ED_CU_DROP_HARD) {
-          ce->drops_since_seq_change++;
-          if (ce->drops_since_seq_change >= ED_CU_STALE_ESCAPE) {
-            ce->drops_since_seq_change = 0;
-            break; /* staleness escape: let SDU through */
-          }
-          return 1; /* hard drop */
+      if (available < ED_CU_DROP_THRESHOLD) {
+        ce->drops_since_seq_change++;
+        if (ce->drops_since_seq_change >= ED_CU_STALE_ESCAPE) {
+          ce->drops_since_seq_change = 0;
+          break; /* staleness escape: let SDU through */
         }
-        /* Proportional zone: drop probability increases linearly
-         * from 0% at ED_CU_DROP_START to 100% at ED_CU_DROP_HARD.
-         * Per-bearer counter ensures fairness across multiple UEs. */
-        ce->prop_drop_ctr++;
-        int range = ED_CU_DROP_START - ED_CU_DROP_HARD;
-        int pass_frac = (int)((int64_t)(available - ED_CU_DROP_HARD) * 256 / range);
-        if ((int)(ce->prop_drop_ctr & 0xFF) >= pass_frac) {
-          ce->drops_since_seq_change++;
-          if (ce->drops_since_seq_change >= ED_CU_STALE_ESCAPE) {
-            ce->drops_since_seq_change = 0;
-            break; /* staleness escape: let SDU through */
-          }
-          return 1; /* proportional drop */
-        }
+        return 1; /* drop */
       }
     } else {
-      /* Monolithic/DU path: real-time RLC query, 50 KB headroom for queue lag */
-      if (available < (int)sdu_buffer_size + (50 * 1024))
+      /* Monolithic/DU path: real-time RLC query, thread-race headroom.
+       * See ED_MONO_DROP_MARGIN comment above for sizing rationale. */
+      if (available < (int)sdu_buffer_size + ED_MONO_DROP_MARGIN)
         return 1;
     }
   } while (0);

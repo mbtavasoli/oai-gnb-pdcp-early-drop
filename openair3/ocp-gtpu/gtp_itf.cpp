@@ -911,6 +911,9 @@ int gtpv1u_create_x2u_tunnel(const instance_t instanceP,
                              const gtpv1u_enb_create_x2u_tunnel_req_t *const create_tunnel_req_pP,
                              gtpv1u_enb_create_x2u_tunnel_resp_t *const create_tunnel_resp_pP)
 {
+  (void)instanceP;
+  (void)create_tunnel_req_pP;
+  (void)create_tunnel_resp_pP;
   AssertFatal(false, "to be developped\n");
 }
 
@@ -1005,6 +1008,8 @@ int gtpv1u_delete_all_s1u_tunnel(const instance_t instance, const rnti_t rnti)
 
 int gtpv1u_delete_x2u_tunnel(const instance_t instanceP, const gtpv1u_enb_delete_tunnel_req_t *const req_pP)
 {
+  (void)instanceP;
+  (void)req_pP;
   LOG_E(GTPU, "x2 tunnel not implemented\n");
   return 0;
 }
@@ -1018,6 +1023,10 @@ static gtpv1u_bearer_t create_bearer(int socket, const struct sockaddr_in *addr,
 
 static int Gtpv1uHandleEchoReq(int h, uint8_t *msgBuf, uint32_t msgBufLen, const struct sockaddr_in *addr)
 {
+  (void)h;
+  (void)msgBuf;
+  (void)msgBufLen;
+  (void)addr;
   Gtpv1uMsgHeaderT *msgHdr = (Gtpv1uMsgHeaderT *)msgBuf;
 
   if (msgHdr->version != 1 || msgHdr->PT != 1) {
@@ -1046,6 +1055,10 @@ static int Gtpv1uHandleEchoReq(int h, uint8_t *msgBuf, uint32_t msgBufLen, const
 
 static int Gtpv1uHandleError(int h, uint8_t *msgBuf, uint32_t msgBufLen, const struct sockaddr_in *addr)
 {
+  (void)h;
+  (void)msgBuf;
+  (void)msgBufLen;
+  (void)addr;
   if (msgBufLen < sizeof(Gtpv1uError))
     LOG_E(GTPU, "Received GTP error indication with truncated size %u (mini size: %lu)\n", msgBufLen,sizeof(Gtpv1uError)+4);
   Gtpv1uError *msg = ( Gtpv1uError *)msgBuf;
@@ -1068,6 +1081,10 @@ static int Gtpv1uHandleError(int h, uint8_t *msgBuf, uint32_t msgBufLen, const s
 
 static int Gtpv1uHandleSupportedExt(int h, uint8_t *msgBuf, uint32_t msgBufLen, const sockaddr_in *addr)
 {
+  (void)h;
+  (void)msgBuf;
+  (void)msgBufLen;
+  (void)addr;
   LOG_E(GTPU, "Supported extensions to be dev\n");
   int rc = GTPNOK;
   return rc;
@@ -1078,6 +1095,10 @@ static int Gtpv1uHandleSupportedExt(int h, uint8_t *msgBuf, uint32_t msgBufLen, 
 // nevertheless we don't take the initiative
 static int Gtpv1uHandleEndMarker(int h, uint8_t *msgBuf, uint32_t msgBufLen, const sockaddr_in *addr)
 {
+  (void)h;
+  (void)msgBuf;
+  (void)msgBufLen;
+  (void)addr;
   Gtpv1uMsgHeaderT *msgHdr = (Gtpv1uMsgHeaderT *)msgBuf;
 
   if (msgHdr->version != 1 || msgHdr->PT != 1) {
@@ -1281,7 +1302,15 @@ static int Gtpv1uHandleGpdu(int h, uint8_t *msgBuf, uint32_t msgBufLen, const st
     }
   }
 
-  if (NR_PDCP_PDU_SN > 0 && NR_PDCP_PDU_SN % 5 == 0) {
+  /* DDDS_REPORT_PERIOD: send one DDDS feedback packet to the CU every N
+   * DL data packets.  Smaller N → fresher buffer info at CU, smaller
+   * required ED_CU_DROP_THRESHOLD, but more F1-U control overhead.
+   * Optimal N ≈ sqrt(R² · S_ddds · B / (p² · C · (R-C)))  (see §9 model).
+   * Typical result: N ≈ 30-50 for a 100-200 Mbps scenario.  Current
+   * default of 5 is deliberately conservative (over-reports); tune up
+   * once the threshold is lowered to match the reduced staleness window. */
+#define DDDS_REPORT_PERIOD 5
+  if (NR_PDCP_PDU_SN > 0 && NR_PDCP_PDU_SN % DDDS_REPORT_PERIOD == 0) {
     LOG_D(GTPU, "Create and send DL DATA Delivery status for the previously received PDU, NR_PDCP_PDU_SN: %u \n", NR_PDCP_PDU_SN);
     int rlc_tx_buffer_space = nr_rlc_get_available_tx_space(ctxt.rntiMaybeUEid, rb_id + 3);
     LOG_D(GTPU, "Available buffer size in RLC for Tx: %d \n", rlc_tx_buffer_space);
@@ -1405,6 +1434,7 @@ int gtpv1u_get_ddds_info(instance_t instance, ue_id_t ue_id, int bearer_id, uint
 
 void *gtpv1uTask(void *args)
 {
+  (void)args;
   while (1) {
     /* Trying to fetch a message from the message queue.
        If the queue is empty, this function will block till a
