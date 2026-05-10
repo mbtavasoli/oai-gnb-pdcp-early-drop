@@ -1169,6 +1169,10 @@ bool nr_pdcp_data_req_drb(protocol_ctxt_t *ctxt_pP,
 
       if (available < ED_CU_DROP_THRESHOLD) {
         ce->drops_since_seq_change++;
+        static _Atomic unsigned long cu_drop_total = 0;
+        unsigned long drop_n = ++cu_drop_total;
+        if (drop_n % 5000 == 1)
+          LOG_I(PDCP, "[EARLY DROP] CU: cumulative_drops=%lu available=%d threshold=%d\n", drop_n, available, ED_CU_DROP_THRESHOLD);
         if (ce->drops_since_seq_change >= ED_CU_STALE_ESCAPE) {
           ce->drops_since_seq_change = 0;
           break; /* staleness escape: let SDU through */
